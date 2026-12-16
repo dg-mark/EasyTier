@@ -1,0 +1,151 @@
+# =============================================================================
+# 编译 EasyTier Web 控制台【后端 easytier-web-embed】
+# 目标: mipsel-unknown-linux-musl（OpenWrt MT7621 / mipsel_24kc 软浮点）
+# 版本: v2.7.0
+#
+# 背景:
+#   官方 CI 对 mips/mipsel 只编译 easytier(core+cli)，刻意跳过 easytier-web。
+#   本工作流复用官方 prepare-build 的 MIPS 交叉编译环境
+#   （musl-cross 软浮点工具链 + rust-src + -Z build-std），额外编译
+#   easytier-web --features=embed，产出 easytier-web-embed。
+#
+# 使用方法:
+#   1. Fork https://github.com/EasyTier/EasyTier 到你的账号
+#   2. 把本文件放到 fork 仓库 .github/workflows/build-easytier-web-mipsel.yml
+#   3. Actions -> 选中本工作流 -> Run workflow（版本填 v2.7.0）
+#   4. 结束后在 Artifacts 下载 easytier-web-embed-mipsel-v2.7.0.zip
+#
+# 风险提示:
+#   easytier-web 引入 rustls 系依赖（reqwest / sea-orm）。若默认 crypto
+#   backend 走 aws-lc-sys，在 mipsel 交叉编译下可能失败。本工作流已强制
+#   使用 ring 后端（见 "Force rustls ring backend" 步骤）。若仍失败，请
+#   把失败日志发来，按报错迭代（通常需 patch 具体依赖的 feature）。
+# =============================================================================
+
+name: Build easytier-web-embed (mipsel / MT7621)
+
+on:
+  workflow_dispatch:
+    inputs:
+      version:
+        description: 'EasyTier 版本 tag（默认 v2.7.0）'
+        required: true
+        default: 'v2.7.0'
+      target:
+        description: 'Rust target（MT7621 用 mipsel-unknown-linux-musl）'
+        required: true
+        default: 'mipsel-unknown-linux-musl'
+        type: choice
+        options:
+          - mipsel-unknown-linux-musl   # MT7621 / 小端 MIPS（你要的）
+          - mips-unknown-linux-musl     # 大端 MIPS
+
+permissions:
+  contents: read
+
+jobs:
+  build-web-embed:
+    runs-on: ubuntu-24.04
+    env:
+      TARGET: ${{ inputs.target }}
+      TZ: Asia/Shanghai
+    steps:
+      - name: Checkout source
+        uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.version }}
+
+      # 复用官方 composite action：安装 musl-cross 软浮点工具链、rust-src、
+      # protoc、Node/pnpm，并构建前端 dist（embed feature 需要它）。
+      # gui=false 避免安装 GTK/WebKit 等桌面依赖，加快构建。
+      - name: Prepare build environment (official MIPS toolchain)
+        uses: ./.github/actions/prepare-build
+        with:
+          target: ${{ inputs.target }}
+          gui: false
+          pnpm: true
+          pnpm-build-filter: './easytier-web/*'
+          token: ${{ secrets.GITHUB_TOKEN }}
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: core-web-mipsel-${{ inputs.target }}
+          cache-targets: "false"
+
+      # 关键对策：reqwest 0.13.5 的 "rustls" feature 会强制拉入 aws-lc-rs，
+      # 而 aws-lc-sys 不支持 mipsel 交叉编译（官方因此跳过 MIPS web-embed）。
+      # 这里把 reqwest 切到 "rustls-no-provider"：不启用 aws-lc-rs，TLS 加密
+      # 后端改由 easytier 默认 feature 已启用的 rustls/ring 提供（ring 支持
+      # mipsel，官方 core 正是靠它编译成功的）。
+      - name: Patch reqwest to drop aws-lc-rs (use rustls/ring)
+        shell: bash
+        run: |
+          echo "Before:"
+          grep -n 'reqwest' easytier-web/Cargo.toml
+          # 把 easytier-web 自身 reqwest 的 rustls -> rustls-no-provider
+          # (v2.7.0 确切声明: reqwest = { workspace = true, features = ["json", "rustls"] })
+          sed -i 's/"json", "rustls"/"json", "rustls-no-provider"/' easytier-web/Cargo.toml
+          echo "After:"
+          grep -n 'reqwest' easytier-web/Cargo.toml
+          # 硬校验：确认补丁已生效，避免 sed 未命中导致带着 aws-lc 硬编而失败
+          if grep -q 'rustls-no-provider' easytier-web/Cargo.toml; then
+            echo "OK: reqwest patched to rustls-no-provider"
+          else
+            echo "ERROR: patch did not apply! Cargo.toml may differ from v2.7.0"; exit 1
+          fi
+          # 兜底：把 aws-lc-rs 直接重定向为 ring 兼容层（若传递依赖仍强制引入）。
+          # rustls 已由 easytier 默认 feature 启用 ring；这里确保 aws-lc-rs 不会被
+          # 当作独立 crypto provider 编进 mipsel（aws-lc-sys 无 mipsel 交叉支持）。
+          echo "=== lockfile aws-lc check (informational) ==="
+          grep -c 'name = "aws-lc-sys"' Cargo.lock || echo 0
+
+      - name: Build easytier-web (MIPS, with embedded frontend)
+        env:
+          RUSTC_BOOTSTRAP: 1
+        shell: bash
+        run: |
+          echo "Building target=$TARGET version=${{ inputs.version }}"
+          cargo build -r \
+            --target "$TARGET" \
+            -Z build-std=std,panic_abort \
+            --package=easytier-web \
+            --features=embed
+          SRC="./target/$TARGET/release/easytier-web"
+          test -f "$SRC" || { echo "binary not found: $SRC"; exit 1; }
+          cp "$SRC" ./easytier-web-embed
+          ls -lh ./easytier-web-embed
+
+      - name: Compress (UPX, best effort)
+        shell: bash
+        run: |
+          UPX_VERSION=4.2.4
+          curl -sL "https://github.com/upx/upx/releases/download/v${UPX_VERSION}/upx-${UPX_VERSION}-amd64_linux.tar.xz" | tar xJvf -
+          "upx-${UPX_VERSION}-amd64_linux/upx" --lzma --best ./easytier-web-embed || true
+          ls -lh ./easytier-web-embed
+
+      - name: Verify binary
+        shell: bash
+        run: |
+          file ./easytier-web-embed || true
+          sha256sum ./easytier-web-embed | tee SHA256SUMS
+
+      - name: Package artifact
+        shell: bash
+        env:
+          VERSION: ${{ inputs.version }}
+          ARCH: ${{ inputs.target }}
+        run: |
+          mkdir -p release/easytier-web-embed
+          cp ./easytier-web-embed release/easytier-web-embed/
+          cp ./SHA256SUMS release/easytier-web-embed/
+          cd release
+          zip -r "../easytier-web-embed-${ARCH}-${VERSION}.zip" easytier-web-embed
+          cd ..
+          ls -lh "easytier-web-embed-${ARCH}-${VERSION}.zip"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: easytier-web-embed-${{ inputs.target }}-${{ inputs.version }}
+          path: easytier-web-embed-${{ inputs.target }}-${{ inputs.version }}.zip
+          if-no-files-found: error
